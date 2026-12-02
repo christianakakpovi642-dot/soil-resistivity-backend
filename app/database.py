@@ -18,6 +18,7 @@ from app.config import (
     DEFAULT_MIN_SUPPORTED_APP_VERSION,
     DEFAULT_UPDATE_URL,
     DEFAULT_UPDATE_MESSAGE,
+    MEASURED_WEIGHT,
 )
 
 _lock = threading.Lock()
@@ -133,9 +134,21 @@ def add_prediction(latitude: float, longitude: float, altitude: float, wenner: f
         conn.close()
 
 
+def measure_exists(latitude: float, longitude: float, altitude: float, wenner: float) -> bool:
+    """Vrai si exactement la même mesure terrain est déjà enregistrée (anti-doublon)."""
+    conn = get_connection()
+    row = conn.execute(
+        "SELECT 1 FROM predictions_history WHERE source = 'measured' "
+        "AND latitude = ? AND longitude = ? AND altitude = ? AND ABS(wenner - ?) < 1e-9 LIMIT 1",
+        (latitude, longitude, altitude, wenner),
+    ).fetchone()
+    conn.close()
+    return row is not None
+
+
 def count_unused_history() -> int:
     conn = get_connection()
-    c = conn.execute("SELECT COUNT(*) AS c FROM predictions_history WHERE used_in_training = 0").fetchone()["c"]
+    c = conn.execute("SELECT COUNT(*) AS c FROM predictions_history WHERE used_in_training = 0 AND source = 'measured'").fetchone()["c"]
     conn.close()
     return c
 
@@ -144,7 +157,12 @@ def get_training_dataframe() -> pd.DataFrame:
     """Combine les données de seed + tout l'historique (mesuré + prédit) pour le ré-entraînement."""
     conn = get_connection()
     seed_df = pd.read_sql_query("SELECT latitude, longitude, altitude, wenner FROM training_seed", conn)
-    hist_df = pd.read_sql_query("SELECT latitude, longitude, altitude, wenner FROM predictions_history", conn)
+    hist_df = pd.read_sql_query(
+        "SELECT latitude, longitude, altitude, wenner FROM predictions_history WHERE source = 'measured'", conn
+    )
+    # Une mesure terrain compte MEASURED_WEIGHT fois (le modèle a 450 points d'amorçage)
+    if not hist_df.empty and MEASURED_WEIGHT > 1:
+        hist_df = pd.concat([hist_df] * MEASURED_WEIGHT, ignore_index=True)
     conn.close()
 
     frames = [df for df in (seed_df, hist_df) if not df.empty]

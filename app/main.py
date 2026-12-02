@@ -1,4 +1,5 @@
 import logging
+import secrets
 
 from fastapi import FastAPI, HTTPException, BackgroundTasks, Header
 from fastapi.middleware.cors import CORSMiddleware
@@ -16,13 +17,17 @@ from app.schemas import (
     AppConfigResponse,
     VersionCheckRequest,
     VersionCheckResponse,
+    MeasureRequest,
+    MeasureBatchRequest,
+    MeasureResponse,
+    PublicMaintenanceAlert,
 )
 from app.model_service import model_service
 from app import database
 from app import retrain_service
 from app import alerts
 from app.version_utils import compare_versions
-from app.config import ADMIN_API_KEY
+from app.config import ADMIN_API_KEY, RETRAIN_THRESHOLD
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("main")
@@ -48,8 +53,19 @@ def on_startup():
 
 
 def _check_admin_key(x_admin_key: str | None):
-    """Protection légère des endpoints admin. Désactivée si ADMIN_API_KEY n'est pas définie."""
-    if ADMIN_API_KEY and x_admin_key != ADMIN_API_KEY:
+    """
+    Protège les endpoints admin. FERMÉ PAR DÉFAUT : si ADMIN_API_KEY n'est pas
+    définie sur le serveur, tous les endpoints admin sont refusés (503) au lieu
+    d'être ouverts à tout le monde.
+    """
+    if not ADMIN_API_KEY:
+        raise HTTPException(
+            status_code=503,
+            detail="ADMIN_API_KEY non configurée sur le serveur : endpoints admin désactivés",
+        )
+    if not x_admin_key or not secrets.compare_digest(
+        x_admin_key.encode("utf-8"), ADMIN_API_KEY.encode("utf-8")
+    ):
         raise HTTPException(status_code=401, detail="Clé admin invalide ou manquante")
 
 
@@ -65,9 +81,10 @@ def predict(request: PredictionRequest, background_tasks: BackgroundTasks):
     """
     Prédit la résistivité du sol pour un point GPS unique.
 
-    Si `measured_resistivity` est fourni (vraie mesure de terrain), elle est
-    stockée comme donnée d'entraînement fiable. Sinon, la prédiction du modèle
-    est stockée comme donnée d'apprentissage (comportement du script original).
+    Endpoint PUBLIC : la prédiction est enregistrée dans l'historique mais
+    n'est JAMAIS utilisée pour l'entraînement. Un éventuel `measured_resistivity`
+    est ignoré : seules les mesures envoyées par l'admin (POST /admin/measures)
+    réentraînent le modèle.
 
     Après la réponse, une vérification de ré-entraînement est lancée en tâche
     de fond : elle ne ralentit jamais cette requête.
@@ -80,11 +97,9 @@ def predict(request: PredictionRequest, background_tasks: BackgroundTasks):
         )
 
         if request.measured_resistivity is not None:
-            label_value = request.measured_resistivity
-            source = "measured"
-        else:
-            label_value = resistivity
-            source = "predicted"
+            logger.warning("measured_resistivity reçu sur /predict (public) : ignoré")
+        label_value = resistivity
+        source = "predicted"
 
         database.add_prediction(
             latitude=request.latitude,
@@ -120,9 +135,8 @@ def predict_batch(request: BatchPredictionRequest, background_tasks: BackgroundT
         results = []
         for p, pred in zip(request.points, predictions):
             if p.measured_resistivity is not None:
-                label_value, source = p.measured_resistivity, "measured"
-            else:
-                label_value, source = pred, "predicted"
+                logger.warning("measured_resistivity reçu sur /predict/batch (public) : ignoré")
+            label_value, source = pred, "predicted"
 
             database.add_prediction(
                 latitude=p.latitude,
@@ -175,8 +189,79 @@ def admin_force_retrain(x_admin_key: str | None = Header(default=None)):
 
 
 # ================================
+# Mesures terrain : ADMIN UNIQUEMENT
+# ================================
+
+def _store_measures(points: list[MeasureRequest], background_tasks: BackgroundTasks) -> MeasureResponse:
+    for m in points:
+        if database.measure_exists(m.latitude, m.longitude, m.altitude, m.resistivity):
+            raise HTTPException(
+                status_code=409,
+                detail=f"Mesure déjà enregistrée ({m.latitude}, {m.longitude}, {m.resistivity} Ohm.m)",
+            )
+    for m in points:
+        database.add_prediction(
+            latitude=m.latitude,
+            longitude=m.longitude,
+            altitude=m.altitude,
+            wenner=m.resistivity,
+            source="measured",
+        )
+    should, _reason = retrain_service.should_retrain()
+    if should:
+        background_tasks.add_task(retrain_service.maybe_retrain)
+    return MeasureResponse(
+        saved=len(points),
+        pending_for_retrain=database.count_unused_history(),
+        retrain_threshold=RETRAIN_THRESHOLD,
+        retrain_triggered=should,
+    )
+
+
+@app.post("/admin/measures", response_model=MeasureResponse)
+def admin_add_measure(
+    measure: MeasureRequest,
+    background_tasks: BackgroundTasks,
+    x_admin_key: str | None = Header(default=None),
+):
+    """Enregistre UNE mesure Wenner réelle (seule source de ré-entraînement)."""
+    _check_admin_key(x_admin_key)
+    return _store_measures([measure], background_tasks)
+
+
+@app.post("/admin/measures/batch", response_model=MeasureResponse)
+def admin_add_measures(
+    batch: MeasureBatchRequest,
+    background_tasks: BackgroundTasks,
+    x_admin_key: str | None = Header(default=None),
+):
+    """Enregistre plusieurs mesures Wenner réelles d'un coup (tout ou rien)."""
+    _check_admin_key(x_admin_key)
+    return _store_measures(batch.points, background_tasks)
+
+
+# ================================
 # Alertes de maintenance
 # ================================
+
+@app.get("/app/maintenance", response_model=list[PublicMaintenanceAlert])
+def public_maintenance():
+    """
+    Alerte publique de maintenance pour l'application mobile (sans clé admin).
+    Le texte réel des alertes peut contenir des détails d'erreurs internes :
+    il n'est JAMAIS exposé ici, seul un message générique est renvoyé.
+    """
+    rows = database.get_alerts(resolved=False, severity="critical")
+    return [
+        PublicMaintenanceAlert(
+            severity="critical",
+            message="Service en cours de maintenance : certaines prédictions peuvent être indisponibles.",
+            resolved=False,
+            created_at=r["created_at"],
+        )
+        for r in rows
+    ]
+
 
 @app.get("/admin/alerts", response_model=list[AlertResponse])
 def admin_list_alerts(

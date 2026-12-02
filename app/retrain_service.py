@@ -62,22 +62,11 @@ def _evaluate_current_model(df: pd.DataFrame):
 
 
 def should_retrain() -> tuple[bool, str]:
-    """Détermine si un ré-entraînement est nécessaire, et pourquoi."""
+    """Réentraînement uniquement lorsque de nouvelles MESURES TERRAIN (Wenner)
+    ont été saisies. Les valeurs prédites par le modèle ne comptent jamais."""
     n_new = database.count_unused_history()
     if n_new >= RETRAIN_THRESHOLD:
-        return True, f"{n_new} nouveaux points >= seuil ({RETRAIN_THRESHOLD})"
-
-    df = database.get_training_dataframe()
-    if len(df) < 10:
-        # Pas assez de données pour qu'une évaluation de performance ait un
-        # sens statistique — inutile de déclencher une tentative de
-        # ré-entraînement qui échouera de toute façon faute de données.
-        return False, ""
-
-    r2 = _evaluate_current_model(df)
-    if r2 is not None and r2 < PERFORMANCE_R2_THRESHOLD:
-        return True, f"Performance R2 ({r2:.3f}) < seuil ({PERFORMANCE_R2_THRESHOLD})"
-
+        return True, f"{n_new} nouvelles mesures terrain >= seuil ({RETRAIN_THRESHOLD})"
     return False, ""
 
 

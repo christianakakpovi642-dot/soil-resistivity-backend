@@ -10,10 +10,10 @@ class PredictionRequest(BaseModel):
         None,
         gt=0,
         description=(
-            "Si l'utilisateur a effectué une vraie mesure Wenner sur le terrain, "
-            "envoie-la ici. Elle sera utilisée comme donnée d'entraînement fiable. "
-            "Si absent, la prédiction du modèle sera utilisée comme donnée d'apprentissage "
-            "(comme dans le script original)."
+            "OBSOLÈTE et IGNORÉ par le serveur : les mesures terrain ne peuvent "
+            "être enregistrées que par l'administrateur via POST /admin/measures. "
+            "Ce champ est conservé uniquement pour la compatibilité des anciennes "
+            "versions de l'application."
         ),
     )
 
@@ -103,3 +103,35 @@ class VersionCheckResponse(BaseModel):
     latest_version: str
     update_url: str
     message: str
+
+
+# ================================
+# Mesures terrain (réservées à l'administrateur)
+# ================================
+
+class MeasureRequest(BaseModel):
+    latitude: float = Field(..., ge=-90, le=90)
+    longitude: float = Field(..., ge=-180, le=180)
+    altitude: float = Field(..., ge=-500, le=9000)
+    resistivity: float = Field(
+        ..., gt=0, le=10000, description="Résistivité mesurée (méthode Wenner), en Ohm.m"
+    )
+
+
+class MeasureBatchRequest(BaseModel):
+    points: list[MeasureRequest] = Field(..., min_length=1, max_length=200)
+
+
+class MeasureResponse(BaseModel):
+    saved: int
+    pending_for_retrain: int
+    retrain_threshold: int
+    retrain_triggered: bool
+
+
+class PublicMaintenanceAlert(BaseModel):
+    """Version publique et assainie d'une alerte (aucun détail technique)."""
+    severity: str
+    message: str
+    resolved: bool = False
+    created_at: str

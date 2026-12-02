@@ -18,7 +18,8 @@ DB_PATH = os.getenv("DB_PATH", "models/history.db")
 INITIAL_DATA_CSV = os.getenv("INITIAL_DATA_CSV", "models/initial_training_data.csv")
 
 # Seuils de ré-entraînement (mêmes valeurs par défaut que ton script original)
-RETRAIN_THRESHOLD = int(os.getenv("RETRAIN_THRESHOLD", 20))
+RETRAIN_THRESHOLD = int(os.getenv("RETRAIN_THRESHOLD", 5))  # nb de NOUVELLES MESURES terrain
+MEASURED_WEIGHT = int(os.getenv("MEASURED_WEIGHT", 3))
 PERFORMANCE_R2_THRESHOLD = float(os.getenv("PERFORMANCE_R2_THRESHOLD", 0.60))
 
 # Poids du modèle hybride (mêmes valeurs par défaut que ton script original)
